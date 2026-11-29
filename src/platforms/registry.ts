@@ -11,8 +11,16 @@ const definitions: Record<PlatformId, PlatformDefinition> = {
       { key: "api_secret", label: "API Secret", required: true, secret: true }
     ],
     capabilities: ["domains.read", "records.read", "records.create", "records.update", "records.delete", "domains.register", "domains.renew", "quota.read"],
+    // 上游文档：create 接受这 8 种类型（NS 写入在 disable_ns_management 下会被上游拒绝，
+    // 由路由层翻译成 ns_management_disabled 提示），update 为部分更新（至少提供 id 或 record_id）。
+    recordTypes: ["A", "AAAA", "CNAME", "TXT", "MX", "NS", "SRV", "CAA"],
+    recordFields: {
+      create: ["name", "ttl", "line", "priority"],
+      update: ["name", "ttl", "line", "priority"]
+    },
     upstreamHosts: ["api005.dnshe.com"],
-    rateLimit: { requests: 55, windowSeconds: 60 }
+    rateLimit: { requests: 60, windowSeconds: 60 },
+    rateLimitNote: "上游文档：默认 60 请求/60 秒；本架构按账号串行聚合，未内置本地令牌桶。"
   },
   cloudflare: {
     id: "cloudflare",
@@ -20,8 +28,13 @@ const definitions: Record<PlatformId, PlatformDefinition> = {
     description: "Cloudflare Zone、DNS 记录和账户资源管理",
     credentialFields: [{ key: "api_token", label: "API Token", required: true, secret: true }],
     capabilities: ["domains.read", "records.read", "records.create", "records.update", "records.delete", "zones.manage", "quota.read"],
+    recordFields: {
+      create: ["name", "ttl", "priority", "proxied"],
+      update: ["name", "ttl", "priority", "proxied"]
+    },
     upstreamHosts: ["api.cloudflare.com"],
-    rateLimit: { requests: 40, windowSeconds: 60 }
+    rateLimit: { requests: 240, windowSeconds: 60 },
+    rateLimitNote: "上游文档：1200 请求/5 分钟（≈240/60 秒）；单账号另有并发与突发限制。"
   },
   dnsneko: {
     id: "dnsneko",
@@ -32,8 +45,14 @@ const definitions: Record<PlatformId, PlatformDefinition> = {
       { key: "api_key", label: "API Key", required: true, secret: true }
     ],
     capabilities: ["domains.read", "records.read", "records.create", "records.update", "records.delete", "records.batch"],
+    recordFields: {
+      create: ["name", "ttl", "line", "priority", "remark"],
+      update: ["name", "ttl", "line", "priority", "remark"]
+    },
+    batchOperations: ["delete", "status", "ttl", "line"],
     upstreamHosts: ["www.dnsneko.com"],
-    rateLimit: { requests: 28, windowSeconds: 60 }
+    rateLimit: { requests: 30, windowSeconds: 60 },
+    rateLimitNote: "上游文档：账号 30 次/60 秒、IP 60 次/60 秒，滑动窗口，超限返回 429 与 Retry-After。"
   },
   gleam: {
     id: "gleam",
@@ -43,8 +62,14 @@ const definitions: Record<PlatformId, PlatformDefinition> = {
     capabilities: ["domains.read", "records.read", "records.create", "records.update", "records.delete"],
     // 上游文档：创建只接受 A / AAAA / CNAME / TXT，TTL 由服务商自动决定，类型创建后不可改。
     recordTypes: ["A", "AAAA", "CNAME", "TXT"],
+    // 上游文档：创建/更新只接受 content 与 proxied；主机名固定为已认领的 fqdn，TTL 与类型不可提交。
+    recordFields: {
+      create: ["proxied"],
+      update: ["proxied"],
+      typeLockedOnUpdate: true
+    },
     upstreamHosts: ["sld.0n.pub"],
-    rateLimit: { requests: 55, windowSeconds: 60 }
+    rateLimitNote: "上游文档未公开限速值；本架构按账号串行聚合，遇到 429 直接透传错误。"
   }
 };
 
@@ -56,6 +81,11 @@ export function listPlatformDefinitions(): PlatformDefinition[] {
     credentialFields: definition.credentialFields.map((field) => ({ ...field })),
     capabilities: [...definition.capabilities],
     ...(definition.recordTypes ? { recordTypes: [...definition.recordTypes] } : {}),
+    ...(definition.recordFields
+      ? { recordFields: { ...definition.recordFields, create: [...definition.recordFields.create], update: [...definition.recordFields.update] } }
+      : {}),
+    ...(definition.batchOperations ? { batchOperations: [...definition.batchOperations] } : {}),
+    ...(definition.rateLimit ? { rateLimit: { ...definition.rateLimit } } : {}),
     upstreamHosts: [...definition.upstreamHosts]
   }));
 }

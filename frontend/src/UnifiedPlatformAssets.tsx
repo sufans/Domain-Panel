@@ -16,6 +16,10 @@ interface PlatformDefinition {
   name: string;
   capabilities: string[];
   recordTypes?: string[];
+  /** 各平台真实支持的记录字段；缺省时前端退回通用字段并隐藏高级选项。 */
+  recordFields?: { create: string[]; update: string[]; typeLockedOnUpdate?: boolean };
+  /** 支持的批量操作；缺省表示不支持任何批量写操作。 */
+  batchOperations?: string[];
 }
 
 interface UnifiedDomain {
@@ -42,6 +46,8 @@ interface UnifiedRecord {
   line: string | null;
   ttl: number;
   priority: number | null;
+  proxied: boolean | null;
+  remark: string | null;
   status: "active" | "paused";
   updatedAt: string | null;
   raw: unknown;
@@ -62,9 +68,11 @@ interface RecordDraft {
   ttl: string;
   line: string;
   priority: string;
+  remark: string;
+  proxied: boolean;
 }
 
-const EMPTY_DRAFT: RecordDraft = { id: null, name: "@", type: "A", content: "", ttl: "600", line: "default", priority: "" };
+const EMPTY_DRAFT: RecordDraft = { id: null, name: "@", type: "A", content: "", ttl: "600", line: "default", priority: "", remark: "", proxied: false };
 /** 首次打开表单时按平台给出合法默认类型，避免 GLEAM 提交它不支持的 MX 等类型。 */
 const draftFor = (platform: ManagedPlatformId): RecordDraft => ({
   ...EMPTY_DRAFT,
@@ -83,6 +91,11 @@ function formatDate(value: string | null) {
 function statusText(domain: UnifiedDomain) {
   if (domain.expired) return "已过期";
   return STATUS_LABEL[domain.status] || `状态 ${domain.status}`;
+}
+
+/** 上游用 TTL=1 表示「自动」（Cloudflare / GLEAM），不要显示成 1 秒。 */
+function ttlText(ttl: number) {
+  return ttl === 1 ? "自动" : String(ttl);
 }
 
 /**
@@ -123,7 +136,8 @@ export function UnifiedPlatformAssets({
   const [draft, setDraft] = useState<RecordDraft | null>(null);
   const [saving, setSaving] = useState(false);
   const [selected, setSelected] = useState<Set<string>>(new Set());
-  const [batchValue, setBatchValue] = useState("");
+  const [batchTtl, setBatchTtl] = useState("");
+  const [batchLine, setBatchLine] = useState("");
   const [batchBusy, setBatchBusy] = useState(false);
 
   const { query } = usePageSearch();
@@ -131,6 +145,22 @@ export function UnifiedPlatformAssets({
 
   const capabilityOf = (platform: string) => definitions.find((item) => item.id === platform)?.capabilities || [];
   const recordTypesOf = (platform?: ManagedPlatformId) => platform ? definitions.find((item) => item.id === platform)?.recordTypes || [] : [];
+  /**
+   * 表单字段由后端能力矩阵驱动。
+   * 后端未下发（旧版本 / 兜底定义缺失）时退回通用字段；GLEAM 仍保持最小表单，
+   * 避免把主机名、TTL 这些上游不接受的值提交上去。
+   */
+  const recordFieldsOf = (platform: ManagedPlatformId | undefined, mode: "create" | "update"): string[] => {
+    if (!platform) return [];
+    const fields = definitions.find((item) => item.id === platform)?.recordFields;
+    const list = mode === "create" ? fields?.create : fields?.update;
+    if (list) return list;
+    return platform === "gleam" ? [] : ["name", "ttl", "line", "priority"];
+  };
+  const typeLockedOnUpdate = (platform?: ManagedPlatformId) =>
+    Boolean(platform && definitions.find((item) => item.id === platform)?.recordFields?.typeLockedOnUpdate);
+  const batchOperationsOf = (platform?: ManagedPlatformId) =>
+    platform ? definitions.find((item) => item.id === platform)?.batchOperations || [] : [];
 
   const load = async (silent = false) => {
     if (managed.length === 0) {
@@ -213,6 +243,19 @@ export function UnifiedPlatformAssets({
     void loadRecords(domain);
   };
 
+  /** 编辑时把整条记录回填到表单，保证「未修改的字段」也带着原值提交。 */
+  const editDraftFor = (record: UnifiedRecord): RecordDraft => ({
+    id: record.id,
+    name: record.name,
+    type: record.type,
+    content: record.value,
+    ttl: String(record.ttl),
+    line: record.line || "default",
+    priority: record.priority === null ? "" : String(record.priority),
+    remark: record.remark || "",
+    proxied: record.proxied === true
+  });
+
   const saveRecord = async () => {
     if (!activeDomain || !draft) return;
     if (!draft.type.trim() || !draft.content.trim()) {
@@ -221,23 +264,24 @@ export function UnifiedPlatformAssets({
     }
     setSaving(true);
     try {
-      // GLEAM 的服务端契约只有 type + content；主机名固定为已认领子域名，
-      // TTL 由服务商决定，多传字段会被上游拒绝，因此按平台裁剪请求体。
-      const body = JSON.stringify(activeDomain.platform === "gleam"
-        ? { type: draft.type.trim().toUpperCase(), content: draft.content.trim() }
-        : {
-            name: draft.name.trim() || "@",
-            type: draft.type.trim().toUpperCase(),
-            content: draft.content.trim(),
-            ttl: Number(draft.ttl) > 0 ? Number(draft.ttl) : 600,
-            line: draft.line.trim() || undefined,
-            priority: draft.priority.trim() === "" ? undefined : Number(draft.priority),
-          });
+      // 请求体按后端下发的字段矩阵裁剪：只提交该平台真正接受的字段，
+      // 否则后端会以 unsupported_record_field 拒绝（这是刻意的严格校验）。
+      const fields = recordFieldsOf(activeDomain.platform, draft.id ? "update" : "create");
+      const body: Record<string, unknown> = {
+        type: draft.type.trim().toUpperCase(),
+        content: draft.content.trim(),
+      };
+      if (fields.includes("name")) body.name = draft.name.trim() || "@";
+      if (fields.includes("ttl") && Number(draft.ttl) > 0) body.ttl = Number(draft.ttl);
+      if (fields.includes("line")) body.line = draft.line.trim();
+      if (fields.includes("priority") && draft.priority.trim() !== "") body.priority = Number(draft.priority);
+      if (fields.includes("remark")) body.remark = draft.remark;
+      if (fields.includes("proxied")) body.proxied = draft.proxied;
       const base = `/api/unified/records/${activeDomain.accountId}/${encodeURIComponent(activeDomain.id)}`;
       const res = await apiFetch(draft.id ? `${base}/${encodeURIComponent(draft.id)}` : base, {
         method: draft.id ? "PUT" : "POST",
         headers: { "Content-Type": "application/json" },
-        body,
+        body: JSON.stringify(body),
       });
       const data = await res.json();
       if (!data.success) throw new Error(data.message || "保存解析记录失败");
@@ -313,8 +357,11 @@ export function UnifiedPlatformAssets({
   const canCreate = capabilities.includes("records.create");
   const canUpdate = capabilities.includes("records.update");
   const canDelete = capabilities.includes("records.delete");
-  const canBatch = capabilities.includes("records.batch");
+  const batchOps = batchOperationsOf(activeDomain?.platform);
+  const canBatch = capabilities.includes("records.batch") && batchOps.length > 0;
   const draftPlatform = activeDomain?.platform;
+  const draftFields = recordFieldsOf(draftPlatform, draft?.id ? "update" : "create");
+  const draftTypeLocked = Boolean(draft?.id) && typeLockedOnUpdate(draftPlatform);
 
   return (
     <section className="space-y-4" aria-label="DNSNEKO 与 GLEAM 平台资产">
@@ -464,13 +511,27 @@ export function UnifiedPlatformAssets({
                     {canBatch && selected.size > 0 && (
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="text-[11px] text-content-muted">已选 {selected.size} 条</span>
-                        <button type="button" disabled={batchBusy} onClick={() => void runBatch("delete")} className="h-8 px-2.5 rounded border border-rose-200 text-rose-600 text-[11px] font-semibold dark:border-rose-900/60 dark:text-rose-400 disabled:opacity-50">批量删除</button>
-                        <button type="button" disabled={batchBusy} onClick={() => void runBatch("status", true)} className="h-8 px-2.5 rounded border border-border-base text-[11px] font-semibold text-content-secondary disabled:opacity-50">启用</button>
-                        <button type="button" disabled={batchBusy} onClick={() => void runBatch("status", false)} className="h-8 px-2.5 rounded border border-border-base text-[11px] font-semibold text-content-secondary disabled:opacity-50">暂停</button>
-                        <input value={batchValue} onChange={(event) => setBatchValue(event.target.value)} placeholder="TTL / 线路" className="form-input h-8 px-2 rounded text-[11px] w-28" />
-                        <button type="button" disabled={batchBusy || !batchValue.trim()} onClick={() => void runBatch(/^\d+$/.test(batchValue.trim()) ? "ttl" : "line", /^\d+$/.test(batchValue.trim()) ? Number(batchValue.trim()) : batchValue.trim())} className="h-8 px-2.5 rounded border border-border-base text-[11px] font-semibold text-content-secondary disabled:opacity-50">
-                          {/^\d+$/.test(batchValue.trim()) ? "改 TTL" : "改线路"}
-                        </button>
+                        {batchOps.includes("delete") && (
+                          <button type="button" disabled={batchBusy} onClick={() => void runBatch("delete")} className="h-8 px-2.5 rounded border border-rose-200 text-rose-600 text-[11px] font-semibold dark:border-rose-900/60 dark:text-rose-400 disabled:opacity-50">批量删除</button>
+                        )}
+                        {batchOps.includes("status") && (
+                          <>
+                            <button type="button" disabled={batchBusy} onClick={() => void runBatch("status", true)} className="h-8 px-2.5 rounded border border-border-base text-[11px] font-semibold text-content-secondary disabled:opacity-50">启用</button>
+                            <button type="button" disabled={batchBusy} onClick={() => void runBatch("status", false)} className="h-8 px-2.5 rounded border border-border-base text-[11px] font-semibold text-content-secondary disabled:opacity-50">暂停</button>
+                          </>
+                        )}
+                        {batchOps.includes("ttl") && (
+                          <>
+                            <input value={batchTtl} onChange={(event) => setBatchTtl(event.target.value)} placeholder="TTL" inputMode="numeric" className="form-input h-8 px-2 rounded text-[11px] w-24" />
+                            <button type="button" disabled={batchBusy || !/^\d+$/.test(batchTtl.trim())} onClick={() => void runBatch("ttl", Number(batchTtl.trim()))} className="h-8 px-2.5 rounded border border-border-base text-[11px] font-semibold text-content-secondary disabled:opacity-50">改 TTL</button>
+                          </>
+                        )}
+                        {batchOps.includes("line") && (
+                          <>
+                            <input value={batchLine} onChange={(event) => setBatchLine(event.target.value)} placeholder="线路" className="form-input h-8 px-2 rounded text-[11px] w-24" />
+                            <button type="button" disabled={batchBusy || !batchLine.trim()} onClick={() => void runBatch("line", batchLine.trim())} className="h-8 px-2.5 rounded border border-border-base text-[11px] font-semibold text-content-secondary disabled:opacity-50">改线路</button>
+                          </>
+                        )}
                       </div>
                     )}
                   </div>
@@ -482,17 +543,17 @@ export function UnifiedPlatformAssets({
                           <select
                             value={draft.type}
                             onChange={(event) => setDraft({ ...draft, type: event.target.value })}
-                            disabled={Boolean(draft.id)}
-                            title={draft.id ? `${PLATFORM_LABEL[draftPlatform as ManagedPlatformId]} 记录创建后不可更改类型` : undefined}
+                            disabled={draftTypeLocked}
+                            title={draftTypeLocked ? `${PLATFORM_LABEL[draftPlatform as ManagedPlatformId]} 记录创建后不可更改类型` : undefined}
                             className="mt-1 form-input w-full h-8 px-2 rounded text-xs uppercase disabled:opacity-60"
                           >
                             {recordTypesOf(draftPlatform).map((type) => <option key={type} value={type}>{type}</option>)}
                           </select>
                         ) : (
-                          <input value={draft.type} onChange={(event) => setDraft({ ...draft, type: event.target.value })} className="mt-1 form-input w-full h-8 px-2 rounded text-xs uppercase" />
+                          <input value={draft.type} onChange={(event) => setDraft({ ...draft, type: event.target.value })} disabled={draftTypeLocked} className="mt-1 form-input w-full h-8 px-2 rounded text-xs uppercase disabled:opacity-60" />
                         )}
                       </label>
-                      {draftPlatform === "dnsneko" && (
+                      {draftFields.includes("name") && (
                         <label className="col-span-1 text-[10px] font-semibold text-content-muted">主机
                           <input value={draft.name} onChange={(event) => setDraft({ ...draft, name: event.target.value })} className="mt-1 form-input w-full h-8 px-2 rounded text-xs" />
                         </label>
@@ -500,14 +561,30 @@ export function UnifiedPlatformAssets({
                       <label className="col-span-2 sm:col-span-2 text-[10px] font-semibold text-content-muted">记录值
                         <input value={draft.content} onChange={(event) => setDraft({ ...draft, content: event.target.value })} className="mt-1 form-input w-full h-8 px-2 rounded text-xs font-mono" />
                       </label>
-                      {draftPlatform === "dnsneko" && (
+                      {draftFields.includes("ttl") && (
                         <label className="col-span-1 text-[10px] font-semibold text-content-muted">TTL
                           <input value={draft.ttl} onChange={(event) => setDraft({ ...draft, ttl: event.target.value })} inputMode="numeric" className="mt-1 form-input w-full h-8 px-2 rounded text-xs" />
                         </label>
                       )}
-                      {draftPlatform === "dnsneko" && (
+                      {draftFields.includes("line") && (
                         <label className="col-span-1 text-[10px] font-semibold text-content-muted">线路
                           <input value={draft.line} onChange={(event) => setDraft({ ...draft, line: event.target.value })} className="mt-1 form-input w-full h-8 px-2 rounded text-xs" />
+                        </label>
+                      )}
+                      {draftFields.includes("priority") && (
+                        <label className="col-span-1 text-[10px] font-semibold text-content-muted">优先级
+                          <input value={draft.priority} onChange={(event) => setDraft({ ...draft, priority: event.target.value })} inputMode="numeric" placeholder="可选" className="mt-1 form-input w-full h-8 px-2 rounded text-xs" />
+                        </label>
+                      )}
+                      {draftFields.includes("remark") && (
+                        <label className="col-span-2 text-[10px] font-semibold text-content-muted">备注
+                          <input value={draft.remark} onChange={(event) => setDraft({ ...draft, remark: event.target.value })} className="mt-1 form-input w-full h-8 px-2 rounded text-xs" />
+                        </label>
+                      )}
+                      {draftFields.includes("proxied") && (
+                        <label className="col-span-2 sm:col-span-1 flex items-end gap-1.5 text-[10px] font-semibold text-content-muted">
+                          <input type="checkbox" checked={draft.proxied} onChange={(event) => setDraft({ ...draft, proxied: event.target.checked })} className="mb-2 accent-primary" />
+                          <span className="mb-1.5">代理</span>
                         </label>
                       )}
                       {draftPlatform === "gleam" && (
@@ -544,14 +621,20 @@ export function UnifiedPlatformAssets({
                             {records.map((record) => (
                               <tr key={record.id} className="border-t border-border-soft">
                                 {canBatch && <td className="px-2 py-2"><input type="checkbox" aria-label={`选择 ${record.name}`} checked={selected.has(record.id)} onChange={() => setSelected((previous) => { const next = new Set(previous); if (next.has(record.id)) next.delete(record.id); else next.add(record.id); return next; })} className="accent-primary" /></td>}
-                                <td className="px-3 py-2 font-mono font-bold text-primary">{record.type}</td>
-                                <td className="px-3 py-2 font-mono text-content-primary">{record.name}</td>
+                                <td className="px-3 py-2 font-mono font-bold text-primary whitespace-nowrap">
+                                  {record.type}
+                                  {record.proxied === true && <span className="ml-1.5 align-middle text-[9px] font-semibold px-1 py-0.5 rounded border border-amber-300 text-amber-700 dark:border-amber-800 dark:text-amber-400">代理</span>}
+                                </td>
+                                <td className="px-3 py-2 font-mono text-content-primary">
+                                  {record.name}
+                                  {record.remark && <span className="block text-[10px] font-sans text-content-muted truncate max-w-[14rem]">{record.remark}</span>}
+                                </td>
                                 <td className="px-3 py-2 font-mono text-content-secondary break-all max-w-[22rem]">{record.value}</td>
                                 <td className="px-3 py-2 text-content-muted">{record.line || "—"}</td>
-                                <td className="px-3 py-2 font-mono text-content-muted">{record.ttl}</td>
+                                <td className="px-3 py-2 font-mono text-content-muted">{ttlText(record.ttl)}</td>
                                 <td className="px-3 py-2"><span className={record.status === "active" ? "text-emerald-600 dark:text-emerald-400" : "text-amber-600 dark:text-amber-400"}>{record.status === "active" ? "启用" : "暂停"}</span></td>
                                 <td className="px-3 py-2 text-right whitespace-nowrap">
-                                  {canUpdate && <button type="button" onClick={() => setDraft({ id: record.id, name: record.name, type: record.type, content: record.value, ttl: String(record.ttl), line: record.line || "default", priority: record.priority === null ? "" : String(record.priority) })} className="text-primary hover:underline font-semibold px-1.5">编辑</button>}
+                                  {canUpdate && <button type="button" onClick={() => setDraft(editDraftFor(record))} className="text-primary hover:underline font-semibold px-1.5">编辑</button>}
                                   {canDelete && <button type="button" onClick={() => void deleteRecord(record)} className="text-rose-600 dark:text-rose-400 hover:underline font-semibold px-1.5" aria-label={`删除 ${record.name}`}><Trash2 className="w-3.5 h-3.5 inline" /></button>}
                                 </td>
                               </tr>
@@ -563,13 +646,17 @@ export function UnifiedPlatformAssets({
                         {records.map((record) => (
                           <div key={record.id} className="border border-border-base rounded p-3 space-y-1.5">
                             <div className="flex items-center justify-between gap-2">
-                              <span className="font-mono text-xs font-bold text-primary">{record.type} · {record.name}</span>
+                              <span className="font-mono text-xs font-bold text-primary">
+                                {record.type} · {record.name}
+                                {record.proxied === true && <span className="ml-1.5 align-middle text-[9px] font-semibold px-1 py-0.5 rounded border border-amber-300 text-amber-700 dark:border-amber-800 dark:text-amber-400">代理</span>}
+                              </span>
                               <span className={`text-[11px] ${record.status === "active" ? "text-emerald-600 dark:text-emerald-400" : "text-amber-600 dark:text-amber-400"}`}>{record.status === "active" ? "启用" : "暂停"}</span>
                             </div>
                             <p className="font-mono text-xs text-content-secondary break-all">{record.value}</p>
-                            <p className="text-[11px] text-content-muted font-mono">TTL {record.ttl}{record.line ? ` · ${record.line}` : ""}</p>
+                            <p className="text-[11px] text-content-muted font-mono">TTL {ttlText(record.ttl)}{record.line ? ` · ${record.line}` : ""}</p>
+                            {record.remark && <p className="text-[11px] text-content-muted">备注：{record.remark}</p>}
                             <div className="flex items-center gap-3 pt-1">
-                              {canUpdate && <button type="button" onClick={() => setDraft({ id: record.id, name: record.name, type: record.type, content: record.value, ttl: String(record.ttl), line: record.line || "default", priority: record.priority === null ? "" : String(record.priority) })} className="text-[11px] font-semibold text-primary">编辑</button>}
+                              {canUpdate && <button type="button" onClick={() => setDraft(editDraftFor(record))} className="text-[11px] font-semibold text-primary">编辑</button>}
                               {canDelete && <button type="button" onClick={() => void deleteRecord(record)} className="text-[11px] font-semibold text-rose-600 dark:text-rose-400">删除</button>}
                             </div>
                           </div>

@@ -17,7 +17,7 @@ import type { DnsState } from "./dns-provider";
 import { toASCII } from "./punycode";
 import "./platforms";
 import { getPlatformAdapter, getPlatformDefinition, listPlatformDefinitions, PlatformError, redactPlatformSecrets } from "./platforms";
-import type { PlatformCapability, PlatformId } from "./platforms";
+import type { PlatformCapability, PlatformDefinition, PlatformId, PlatformRecordField } from "./platforms";
 
 /**
  * 统一成功响应封装 — 将 payload 扁平化后附加 success: true，
@@ -1228,7 +1228,21 @@ app.post("/api/accounts/:id/check", async (c) => {
   }
 });
 
-type UnifiedRecordBody = { name?: unknown; type?: unknown; content?: unknown; ttl?: unknown; priority?: unknown; line?: unknown };
+type UnifiedRecordBody = {
+  name?: unknown; type?: unknown; content?: unknown; ttl?: unknown;
+  priority?: unknown; line?: unknown; remark?: unknown; proxied?: unknown;
+};
+
+/** 统一记录契约里可以被平台能力矩阵打开/关闭的字段（type / content 除外）。 */
+const UNIFIED_RECORD_FIELDS: PlatformRecordField[] = ["name", "ttl", "line", "priority", "remark", "proxied"];
+
+const UNIFIED_RECORD_FIELD_LABELS: Record<PlatformRecordField, string> = {
+  name: "主机名", ttl: "TTL", line: "线路", priority: "优先级", remark: "备注", proxied: "代理开关"
+};
+
+const BATCH_OPERATION_LABELS: Record<"delete" | "status" | "ttl" | "line", string> = {
+  delete: "删除", status: "暂停/启用", ttl: "修改 TTL", line: "修改线路"
+};
 
 function unifiedRecordId(value: unknown, label: string): string {
   const id = typeof value === "number"
@@ -1250,38 +1264,127 @@ async function unifiedJsonBody(c: Context): Promise<Record<string, unknown>> {
   }
 }
 
-function unifiedRecordInput(body: UnifiedRecordBody): CreateDnsRecordParams {
-  const type = String(body.type || "").trim().toUpperCase();
-  const content = String(body.content || "").trim();
-  const name = String(body.name || "@").trim() || "@";
-  if (!/^[A-Z][A-Z0-9-]{0,15}$/.test(type)) throw new PlatformError("记录类型无效", 400, "invalid_record_type");
+type ParsedRecordInput = {
+  type?: string;
+  name?: string;
+  content: string;
+  ttl?: number;
+  priority?: number;
+  line?: string;
+  remark?: string;
+  proxied?: boolean;
+};
+
+/**
+ * 按平台能力矩阵解析统一记录请求体。
+ *
+ * 请求体里出现平台不支持的字段时直接 400，而不是静默丢弃 ——
+ * 静默丢弃会让调用方以为修改成功（例如给 GLEAM 传 ttl），实际没有生效。
+ * type / content 是所有平台的基础字段，不参与白名单校验。
+ */
+function parseUnifiedRecordBody(
+  body: UnifiedRecordBody,
+  definition: PlatformDefinition,
+  mode: "create" | "update"
+): ParsedRecordInput {
+  // 先校验基础字段：类型错误比「字段不支持」更能说明调用方的问题。
+  const type = body.type === undefined ? "" : String(body.type).trim().toUpperCase();
+  if (mode === "create" || body.type !== undefined) {
+    if (!/^[A-Z][A-Z0-9-]{0,15}$/.test(type)) throw new PlatformError("记录类型无效", 400, "invalid_record_type");
+    // 记录类型上限属于平台契约，必须比字段白名单更早判定：
+    // 否则「MX + 多余字段」会先报 unsupported_record_field，掩盖真正的不支持类型。
+    if (definition.recordTypes?.length && type && !definition.recordTypes.includes(type)) {
+      throw new PlatformError(
+        `${definition.name} 只支持 ${definition.recordTypes.join(" / ")} 记录（收到 ${type}）`,
+        400,
+        "unsupported_record_type"
+      );
+    }
+  }
+
+  const content = String(body.content ?? "").trim();
   if (!content) throw new PlatformError("记录值不能为空", 400, "bad_request");
-  if (name.length > 255) throw new PlatformError("主机名长度不能超过 255 个字符", 400, "bad_request");
   if (content.length > 8192) throw new PlatformError("记录值长度不能超过 8192 个字符", 400, "bad_request");
-  const ttlParam = body.ttl === undefined || body.ttl === null || body.ttl === "" ? 600 : Number(body.ttl);
-  if (!Number.isInteger(ttlParam) || ttlParam <= 0 || ttlParam > 2147483647) {
+
+  const allowed = (mode === "create" ? definition.recordFields?.create : definition.recordFields?.update) ?? [];
+  for (const field of UNIFIED_RECORD_FIELDS) {
+    if (body[field] === undefined) continue;
+    if (!allowed.includes(field)) {
+      throw new PlatformError(
+        `${definition.name} 不支持在${mode === "create" ? "创建" : "更新"}记录时提交${UNIFIED_RECORD_FIELD_LABELS[field]}`,
+        400,
+        "unsupported_record_field"
+      );
+    }
+  }
+
+  const name = body.name === undefined ? undefined : String(body.name).trim() || "@";
+  if (name !== undefined && name.length > 255) {
+    throw new PlatformError("主机名长度不能超过 255 个字符", 400, "bad_request");
+  }
+
+  const ttl = body.ttl === undefined || body.ttl === null || body.ttl === "" ? undefined : Number(body.ttl);
+  if (ttl !== undefined && (!Number.isInteger(ttl) || ttl <= 0 || ttl > 2147483647)) {
     throw new PlatformError("TTL 必须是正整数秒数", 400, "invalid_ttl");
   }
-  const priorityParam = body.priority === undefined || body.priority === null || body.priority === "" ? undefined : Number(body.priority);
-  if (priorityParam !== undefined && (!Number.isInteger(priorityParam) || priorityParam < 0 || priorityParam > 65535)) {
+
+  const priority = body.priority === undefined || body.priority === null || body.priority === "" ? undefined : Number(body.priority);
+  if (priority !== undefined && (!Number.isInteger(priority) || priority < 0 || priority > 65535)) {
     throw new PlatformError("优先级必须是 0 到 65535 的整数", 400, "invalid_priority");
   }
+
   const lineParam = body.line === undefined || body.line === null ? "" : String(body.line).trim();
   if (lineParam.length > 128) throw new PlatformError("线路名称长度不能超过 128 个字符", 400, "bad_request");
+  const line = lineParam || undefined;
+
+  const remark = body.remark === undefined || body.remark === null ? undefined : String(body.remark).trim();
+  if (remark !== undefined && remark.length > 255) {
+    throw new PlatformError("备注长度不能超过 255 个字符", 400, "bad_request");
+  }
+
+  if (body.proxied !== undefined && body.proxied !== null && typeof body.proxied !== "boolean") {
+    throw new PlatformError("代理开关必须是布尔值", 400, "bad_request");
+  }
+  const proxied = typeof body.proxied === "boolean" ? body.proxied : undefined;
+
+  return { type: type || undefined, name, content, ttl, priority, line, remark, proxied };
+}
+
+/** 创建记录时的统一默认值：name 缺省 @、TTL 缺省 600（各上游的通用默认）。 */
+function unifiedCreateParams(parsed: ParsedRecordInput): CreateDnsRecordParams {
+  const type = parsed.type || "";
   return {
     subdomain_id: 0,
     type,
-    name,
-    content,
-    ttl: ttlParam,
-    priority: priorityParam,
-    line: lineParam || undefined
+    name: parsed.name ?? "@",
+    content: parsed.content,
+    ttl: parsed.ttl ?? 600,
+    // 优先级只对 MX / SRV 有意义；其它类型下发会被上游当成未知字段。
+    priority: type === "MX" || type === "SRV" ? parsed.priority : undefined,
+    line: parsed.line,
+    remark: parsed.remark,
+    proxied: parsed.proxied
   };
 }
 
 async function unifiedAdapterFor(dbManager: DatabaseManager, accountId: number) {
   const auth = await dbManager.getPlatformCredentials(accountId);
   return { auth, adapter: getPlatformAdapter(auth.provider) };
+}
+
+/**
+ * 解析目标域名模型。
+ * 上游有单域名接口时优先直查，避免为一个域名把全量分页拉一遍（Cloudflare 的
+ * zone 列表与 DNSNEKO 的域名列表都会分页）。
+ */
+async function resolveTargetDomain(
+  adapter: ReturnType<typeof getPlatformAdapter>,
+  auth: Awaited<ReturnType<DatabaseManager["getPlatformCredentials"]>>,
+  accountId: number,
+  domainId: string
+) {
+  if (adapter.getDomain) return adapter.getDomain(auth.credentials, domainId, accountId, auth.alias);
+  return (await adapter.listDomains(auth.credentials, accountId, auth.alias)).find((item) => item.id === domainId) ?? null;
 }
 
 function assertCapability(provider: PlatformId, capability: PlatformCapability): void {
@@ -1356,11 +1459,12 @@ const unifiedCreateRecord = async (c: Context) => {
   const dbManager = c.get("db");
   try {
     const { accountId, domainId } = unifiedTarget(c);
-    const input = unifiedRecordInput(await unifiedJsonBody(c));
     const { auth, adapter } = await unifiedAdapterFor(dbManager, accountId);
     assertCapability(auth.provider, "records.create");
+    const definition = getPlatformDefinition(auth.provider);
+    const input = unifiedCreateParams(parseUnifiedRecordBody(await unifiedJsonBody(c) as UnifiedRecordBody, definition, "create"));
     if (auth.provider === "cloudflare") {
-      const domain = (await adapter.listDomains(auth.credentials, accountId, auth.alias)).find((item) => item.id === domainId);
+      const domain = await resolveTargetDomain(adapter, auth, accountId, domainId);
       if (!domain) throw new PlatformError("目标 Zone 不在当前 Cloudflare 账号下", 404, "domain_not_found");
       input.zone_name = domain.name;
     }
@@ -1376,11 +1480,40 @@ const unifiedUpdateRecord = async (c: Context) => {
   try {
     const { accountId, domainId } = unifiedTarget(c);
     const recordId = unifiedRecordId(c.req.param("recordId"), "记录 ID");
-    const input = unifiedRecordInput(await unifiedJsonBody(c));
+    const body = await unifiedJsonBody(c) as UnifiedRecordBody;
     const { auth, adapter } = await unifiedAdapterFor(dbManager, accountId);
     assertCapability(auth.provider, "records.update");
-    if (auth.provider === "cloudflare") {
-      const domain = (await adapter.listDomains(auth.credentials, accountId, auth.alias)).find((item) => item.id === domainId);
+    const definition = getPlatformDefinition(auth.provider);
+    const parsed = parseUnifiedRecordBody(body, definition, "update");
+
+    // 四个上游的写接口都是整条覆盖（PUT）：必须先用当前值补齐，
+    // 否则调用方没传的字段会被上游重置 —— 最典型的是 Cloudflare 的
+    // proxied 变成 false（小黄云被静默关闭）、TTL 回落成自动。
+    const existing = adapter.getRecord
+      ? await adapter.getRecord(auth.credentials, domainId, recordId)
+      : (await adapter.listRecords(auth.credentials, domainId)).find((item) => item.id === recordId);
+    if (!existing) throw new PlatformError("解析记录不存在", 404, "record_not_found");
+    if (parsed.type !== undefined && parsed.type !== existing.type && definition.recordFields?.typeLockedOnUpdate) {
+      throw new PlatformError(`${definition.name} 的记录类型创建后不可修改（当前 ${existing.type}）`, 400, "unsupported_record_type");
+    }
+
+    const nextType = parsed.type ?? existing.type;
+    const input: CreateDnsRecordParams = {
+      subdomain_id: 0,
+      type: nextType,
+      name: parsed.name ?? existing.name,
+      content: parsed.content,
+      ttl: parsed.ttl ?? existing.ttl,
+      priority: nextType === "MX" || nextType === "SRV" ? parsed.priority ?? existing.priority ?? undefined : undefined,
+      line: parsed.line ?? existing.line ?? undefined,
+      // 请求体显式传空字符串表示清空备注；未传则保留原值。
+      remark: body.remark === undefined ? existing.remark ?? undefined : parsed.remark,
+      proxied: body.proxied === undefined ? existing.proxied ?? undefined : parsed.proxied
+    };
+    // 只有显式改主机名时才需要 zone 名来补全相对名；
+    // 未改主机名时 existing.name 已是上游完整域名，可省掉一次 zone 列表分页。
+    if (auth.provider === "cloudflare" && parsed.name !== undefined) {
+      const domain = await resolveTargetDomain(adapter, auth, accountId, domainId);
       if (!domain) throw new PlatformError("目标 Zone 不在当前 Cloudflare 账号下", 404, "domain_not_found");
       input.zone_name = domain.name;
     }
@@ -1436,8 +1569,11 @@ const unifiedBatchRecords = async (c: Context) => {
     }
     const { auth, adapter } = await unifiedAdapterFor(dbManager, accountId);
     const definition = getPlatformDefinition(auth.provider);
-    if (!definition.capabilities.includes("records.batch") || !adapter.batchOperation) {
-      throw new PlatformError(`${definition.name} 不支持批量解析操作`, 400, "unsupported_batch_operation");
+    // 批量能力按操作粒度判定：未来平台只支持部分操作时，不能因为
+    // records.batch 存在就把四类写操作全部放开。
+    const supportedBatch = definition.batchOperations ?? [];
+    if (!definition.capabilities.includes("records.batch") || !adapter.batchOperation || !supportedBatch.includes(operation)) {
+      throw new PlatformError(`${definition.name} 不支持批量${BATCH_OPERATION_LABELS[operation]}`, 400, "unsupported_batch_operation");
     }
     await adapter.batchOperation(auth.credentials, domainId, operation, ids, body.value as string | number | boolean | undefined);
     return c.json(successRes({ platform: auth.provider, operation, count: ids.length }));
@@ -2173,6 +2309,21 @@ function normalizeDnsRecordName(rawName: string, fullDomain: string): string {
  * NOTE: DNSHE 上游 API 在 disable_ns_management 开关禁用时，会直接拒绝 NS 类型
  * 记录的写入并返回 403，此处翻译为更友好的中文提示。创建 / 修改 / 批量创建共用。
  */
+/**
+ * 共享 DNS 写路由（只有 DNSHE / Cloudflare 两条客户端分支）里仅属于其他平台的字段。
+ *
+ * DNSHE 文档的 create / update 参数表没有 proxied / remark / zone_name。
+ * 把 Cloudflare 或 DNSNEKO 的字段原样摊平透传过去属于未定义行为；
+ * 这里显式剔除，既避免上游报未知字段，也避免以后新增平台时字段互相污染。
+ */
+const FOREIGN_DNS_WRITE_FIELDS = ["proxied", "remark", "zone_name"];
+
+function stripForeignDnsWriteFields(body: Record<string, unknown>): Record<string, unknown> {
+  const next = { ...body };
+  for (const key of FOREIGN_DNS_WRITE_FIELDS) delete next[key];
+  return next;
+}
+
 function translateDnsWriteError(raw: string, type?: unknown, code?: string): { message: string; errorCode: string } {
   const isNsType = String(type || "").toUpperCase() === "NS";
   const is403 = raw.includes("403") || raw.includes("Forbidden");
@@ -2314,7 +2465,7 @@ app.post("/api/domains/:id/dns", async (c) => {
     } else {
       res = await client.createDnsRecord({
         subdomain_id: domainId,
-        ...body,
+        ...stripForeignDnsWriteFields(body),
         name: recordName
       } as CreateDnsRecordParams);
     }
@@ -2435,7 +2586,7 @@ app.post("/api/domains/:id/dns/batch", async (c) => {
         if (client instanceof CloudflareClient) {
           res = await client.createDnsRecord({ zone_id: cfZoneId, zone_name: domainInfo.full_domain, type, name, content, ttl, priority, proxied });
         } else {
-          res = await client.createDnsRecord({ ...params, subdomain_id: domainId } as unknown as CreateDnsRecordParams);
+          res = await client.createDnsRecord({ ...stripForeignDnsWriteFields(params), subdomain_id: domainId } as unknown as CreateDnsRecordParams);
         }
         if (res && res.success) {
           successCount++;
@@ -2540,7 +2691,7 @@ app.post("/api/domains/:id/dns/batch-update", async (c) => {
           res = await client.updateDnsRecord({ zone_id: cfZoneId, zone_name: domainInfo.full_domain, record_id: recordId, type, name, content, ttl, priority, proxied });
         } else {
           res = await client.updateDnsRecord({
-            ...params,
+            ...stripForeignDnsWriteFields(params),
             record_id: recordId,
           } as unknown as UpdateDnsRecordParams);
         }
@@ -2708,7 +2859,7 @@ app.put("/api/domains/:id/dns/:record_id", async (c) => {
     // NOTE: 先摊平 body 以透传 weight / port / target 等上游可选字段，再覆盖需要
     // 规范化的字段；优先级与线路在不适用时显式删掉，避免把 A 记录的 priority 传上去。
     const params: Record<string, unknown> = {
-      ...body,
+      ...stripForeignDnsWriteFields(body),
       record_id: recordId,
       subdomain_id: domainId,
       type,
@@ -4875,8 +5026,9 @@ app.get("/api/domains/:accountId/:domainId", async (c) => {
     const { accountId, domainId } = unifiedTarget(c);
     const { auth, adapter } = await unifiedAdapterFor(dbManager, accountId);
     assertCapability(auth.provider, "domains.read");
-    const domains = await adapter.listDomains(auth.credentials, accountId, auth.alias);
-    const domain = domains.find((item) => item.id === domainId);
+    // 上游有单域名接口时优先直查，避免为一个域名拉全量分页；
+    // 未实现 getDomain 的适配器退回列表过滤。
+    const domain = await resolveTargetDomain(adapter, auth, accountId, domainId);
     if (!domain) return c.json(errorRes("域名不存在或不属于该账号", "domain_not_found"), 404);
     return c.json(successRes({ domain, platform: auth.provider }));
   } catch (error) {

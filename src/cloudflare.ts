@@ -504,6 +504,20 @@ export class CloudflareClient {
   }
 
   /**
+   * 读取单条 DNS 记录
+   *
+   * 统一编辑路由需要「当前值」来补齐整条覆盖的 PUT；有单条接口时不要
+   * 为一个记录把 zone 下的全部分页拉一遍（大 zone 会打满读取预算）。
+   */
+  async getDnsRecord(zoneId: string | number, recordId: string | number): Promise<DnsRecordInfo> {
+    const record = await this.request<CfDnsRecord>(
+      "GET",
+      `/zones/${encodeURIComponent(String(zoneId))}/dns_records/${encodeURIComponent(String(recordId))}`
+    );
+    return mapCfRecord(record);
+  }
+
+  /**
    * 列出 zone 下全部 DNS 解析记录（分页拉全，映射为内部形状）
    */
   async listDnsRecords(zoneId: string | number): Promise<ListDnsRecordsResponse> {

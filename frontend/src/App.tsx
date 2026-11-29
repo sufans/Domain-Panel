@@ -167,8 +167,14 @@ interface PlatformDefinition {
   capabilities: string[];
   /** 上游允许的记录类型；缺省表示不限，前端据此收敛类型输入。 */
   recordTypes?: string[];
+  /** 各平台真实支持的记录字段；缺省时前端按通用字段兜底。 */
+  recordFields?: { create: string[]; update: string[]; typeLockedOnUpdate?: boolean };
+  /** 支持的批量操作；缺省或空表示不支持任何批量写操作。 */
+  batchOperations?: string[];
   upstreamHosts: string[];
-  rateLimit: { requests: number; windowSeconds: number };
+  /** 上游公开限速；未公开时缺省。 */
+  rateLimit?: { requests: number; windowSeconds: number };
+  rateLimitNote?: string;
 }
 
 /** `/api/overview` 返回的聚合数据（全部来自本地缓存，不打扰上游） */
@@ -3367,23 +3373,34 @@ export default function App() {
       { id: "dnshe", name: "DNSHE", description: "DNSHE 子域名、解析记录、注册与续期管理",
         credentialFields: [{ key: "api_key", label: "API Key", required: true }, { key: "api_secret", label: "API Secret", required: true, secret: true }],
         capabilities: ["domains.read", "records.read", "records.create", "records.update", "records.delete", "domains.register", "domains.renew", "quota.read"],
-        upstreamHosts: ["api005.dnshe.com"], rateLimit: { requests: 55, windowSeconds: 60 } },
+        recordTypes: ["A", "AAAA", "CNAME", "TXT", "MX", "NS", "SRV", "CAA"],
+        recordFields: { create: ["name", "ttl", "line", "priority"], update: ["name", "ttl", "line", "priority"] },
+        upstreamHosts: ["api005.dnshe.com"], rateLimit: { requests: 60, windowSeconds: 60 },
+        rateLimitNote: "上游文档：默认 60 请求/60 秒" },
       { id: "cloudflare", name: "Cloudflare", description: "Cloudflare Zone、DNS 记录和账户资源管理",
         credentialFields: [{ key: "api_token", label: "API Token", required: true, secret: true }],
         capabilities: ["domains.read", "records.read", "records.create", "records.update", "records.delete", "zones.manage", "quota.read"],
-        upstreamHosts: ["api.cloudflare.com"], rateLimit: { requests: 40, windowSeconds: 60 } },
+        recordFields: { create: ["name", "ttl", "priority", "proxied"], update: ["name", "ttl", "priority", "proxied"] },
+        upstreamHosts: ["api.cloudflare.com"], rateLimit: { requests: 240, windowSeconds: 60 },
+        rateLimitNote: "上游文档：1200 请求/5 分钟" },
       { id: "dnsneko", name: "DNSNEKO", description: "DNSNEKO 域名、解析记录和批量 DNS 操作",
         credentialFields: [{ key: "username", label: "Username", required: true }, { key: "api_key", label: "API Key", required: true, secret: true }],
         capabilities: ["domains.read", "records.read", "records.create", "records.update", "records.delete", "records.batch"],
-        upstreamHosts: ["www.dnsneko.com"], rateLimit: { requests: 28, windowSeconds: 60 } },
+        recordFields: { create: ["name", "ttl", "line", "priority", "remark"], update: ["name", "ttl", "line", "priority", "remark"] },
+        batchOperations: ["delete", "status", "ttl", "line"],
+        upstreamHosts: ["www.dnsneko.com"], rateLimit: { requests: 30, windowSeconds: 60 },
+        rateLimitNote: "上游文档：账号 30 次/60 秒、IP 60 次/60 秒" },
       { id: "gleam", name: "GLEAM", description: "GLEAM 子域名和解析记录管理",
         credentialFields: [{ key: "api_key", label: "API Key", required: true, secret: true, placeholder: "hl6_xxxxxxxxxxxx" }],
         capabilities: ["domains.read", "records.read", "records.create", "records.update", "records.delete"],
         recordTypes: ["A", "AAAA", "CNAME", "TXT"],
-        upstreamHosts: ["sld.0n.pub"], rateLimit: { requests: 55, windowSeconds: 60 } }
+        recordFields: { create: ["proxied"], update: ["proxied"], typeLockedOnUpdate: true },
+        upstreamHosts: ["sld.0n.pub"],
+        rateLimitNote: "上游文档未公开限速" }
     ];
     if (!platformDefinitions.length) return builtin;
-    return builtin.map((item) => platformDefinitions.find((remote) => remote.id === item.id) || item);
+    // 远端字段优先，但保留内置兜底：旧后端没下发的新字段仍能被前端识别。
+    return builtin.map((item) => ({ ...item, ...(platformDefinitions.find((remote) => remote.id === item.id) || {}) }));
   }, [platformDefinitions]);
 
   /** 注册目标账号的可用额度口径：未读取或读取失败时保持可选，但明确提示未知。 */

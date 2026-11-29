@@ -14,6 +14,21 @@ export type PlatformCapability =
   | "zones.manage"
   | "quota.read";
 
+/** 统一记录契约里可以按平台开关的字段。 */
+export type PlatformRecordField = "name" | "ttl" | "line" | "priority" | "remark" | "proxied";
+
+export interface PlatformRecordFields {
+  /** 创建时可提交的字段；不含 type / content —— 这两个是必填基础字段。 */
+  create: PlatformRecordField[];
+  /** 修改时可提交的字段。 */
+  update: PlatformRecordField[];
+  /** 记录类型创建后不可修改（GLEAM 上游明确限制）。 */
+  typeLockedOnUpdate?: boolean;
+}
+
+/** 批量操作的粒度：子集能力不能被一个布尔值放大成全集。 */
+export type PlatformBatchOperation = "delete" | "status" | "ttl" | "line";
+
 export interface PlatformCredentialField {
   key: "api_key" | "api_secret" | "api_token" | "username";
   label: string;
@@ -30,8 +45,15 @@ export interface PlatformDefinition {
   capabilities: PlatformCapability[];
   /** 上游允许创建/修改的记录类型；缺省表示不限。 */
   recordTypes?: string[];
+  /** 各平台真实支持的记录字段，前端据此裁剪表单而不是靠平台名硬编码。 */
+  recordFields?: PlatformRecordFields;
+  /** 支持的批量操作；缺省或空数组表示不支持任何批量写操作。 */
+  batchOperations?: PlatformBatchOperation[];
   upstreamHosts: string[];
-  rateLimit: { requests: number; windowSeconds: number };
+  /** 上游公开的限速；未公开时缺省。 */
+  rateLimit?: { requests: number; windowSeconds: number };
+  /** 限速口径说明：区分「上游文档值」与「本架构的保守预算」。 */
+  rateLimitNote?: string;
 }
 
 export interface UnifiedDomain {
@@ -58,6 +80,10 @@ export interface UnifiedRecord {
   line: string | null;
   ttl: number;
   priority: number | null;
+  /** 上游代理开关（Cloudflare 小黄云 / GLEAM proxied）；不支持时为 null。 */
+  proxied: boolean | null;
+  /** 上游备注；不支持时为 null。 */
+  remark: string | null;
   status: "active" | "paused";
   updatedAt: string | null;
   raw: unknown;
@@ -74,11 +100,21 @@ export interface PlatformAdapter {
   readonly platform: PlatformId;
   verify(credentials: PlatformCredentials): Promise<{ alias?: string | null; identity?: string | null }>;
   listDomains(credentials: PlatformCredentials, accountId: number, accountAlias: string): Promise<UnifiedDomain[]>;
+  /**
+   * 单域名详情。上游有专用接口时优先使用，避免为了一个域名拉全量分页；
+   * 未实现时统一路由会退回 listDomains 过滤。
+   */
+  getDomain?(credentials: PlatformCredentials, domainId: string, accountId: number, accountAlias: string): Promise<UnifiedDomain | null>;
   listRecords(credentials: PlatformCredentials, domainId: string): Promise<UnifiedRecord[]>;
+  /**
+   * 单条记录读取。上游有专用接口时优先使用，
+   * 避免编辑一条记录就拉全量分页；未实现时统一路由退回 listRecords 查找。
+   */
+  getRecord?(credentials: PlatformCredentials, domainId: string, recordId: string): Promise<UnifiedRecord | null>;
   createRecord(credentials: PlatformCredentials, domainId: string, input: CreateDnsRecordParams): Promise<UnifiedRecord | null>;
   updateRecord(credentials: PlatformCredentials, domainId: string, recordId: string, input: UpdateDnsRecordParams): Promise<UnifiedRecord | null>;
   deleteRecord(credentials: PlatformCredentials, domainId: string, recordId: string): Promise<void>;
-  batchOperation?(credentials: PlatformCredentials, domainId: string, operation: "delete" | "status" | "ttl" | "line", ids: string[], value?: string | number | boolean): Promise<void>;
+  batchOperation?(credentials: PlatformCredentials, domainId: string, operation: PlatformBatchOperation, ids: string[], value?: string | number | boolean): Promise<void>;
 }
 
 export class PlatformError extends Error {

@@ -6,7 +6,7 @@ import { PlatformError, redactPlatformSecrets, remainingDays } from "../types";
 const BASE = "https://www.dnsneko.com/api/v1/dns";
 type NekoResponse<T> = { code: number | string; message?: string; data: T | null };
 type NekoDomain = { id: string; domain: string; status: number; expired: boolean; expireTime?: string; recordCount?: string; createTime?: string };
-type NekoRecord = { id: string; name: string; type: string; value: string; line: string; ttl: number; priority: number | null; status: number; updateTime: string | null };
+type NekoRecord = { id: string; name: string; type: string; value: string; line: string; ttl: number; priority: number | null; remark?: string | null; status: number; updateTime: string | null };
 type NekoPage<T> = { domains?: NekoDomain[]; records?: NekoRecord[]; total?: string | number; pages?: string | number };
 
 /**
@@ -58,7 +58,8 @@ export function createDnsNekoAdapter(): PlatformAdapter {
       const domains: NekoDomain[] = [];
       for (let page = 1; page <= 50; page++) {
         const data = await request<NekoPage<NekoDomain>>(credentials, `/domains?page=${page}&size=100`);
-        domains.push(...(data.domains || []));
+        // data 可能为 null（上游用 data:null 表示空结果），不能直接访问属性。
+        domains.push(...(data?.domains || []));
         if (!hasNextPage(data, page, "domains")) break;
       }
       return domains.map((item): UnifiedDomain => ({
@@ -67,21 +68,39 @@ export function createDnsNekoAdapter(): PlatformAdapter {
         expired: Boolean(item.expired), remainingDays: remainingDays(item.expireTime), recordCount: item.recordCount ? Number(item.recordCount) : null, raw: item
       }));
     },
+    async getDomain(credentials, domainId, accountId, accountAlias) {
+      const data = await request<{ domain?: NekoDomain } | null>(credentials, `/domains/${encodeURIComponent(domainId)}`);
+      const item = data?.domain;
+      if (!item) return null;
+      return {
+        id: item.id, name: item.domain, platform: "dnsneko", accountId, accountAlias,
+        status: String(item.status), createdAt: item.createTime || null, expiresAt: item.expireTime || null,
+        expired: Boolean(item.expired), remainingDays: remainingDays(item.expireTime),
+        recordCount: item.recordCount ? Number(item.recordCount) : null, raw: item
+      };
+    },
     async listRecords(credentials, domainId) {
       const records: NekoRecord[] = [];
       for (let page = 1; page <= 50; page++) {
         const data = await request<NekoPage<NekoRecord>>(credentials, `/records?domainId=${encodeURIComponent(domainId)}&page=${page}&size=100`);
-        records.push(...(data.records || []));
+        records.push(...(data?.records || []));
         if (!hasNextPage(data, page, "records")) break;
       }
-      return records.map((item): UnifiedRecord => ({ id: item.id, domainId, name: item.name, type: item.type, value: item.value, line: item.line || null, ttl: item.ttl, priority: item.priority, status: item.status === 1 ? "active" : "paused", updatedAt: item.updateTime, raw: item }));
+      return records.map((item): UnifiedRecord => ({
+        id: item.id, domainId, name: item.name, type: item.type, value: item.value,
+        line: item.line || null, ttl: item.ttl, priority: item.priority,
+        proxied: null,
+        remark: item.remark ? String(item.remark) : null,
+        status: item.status === 1 ? "active" : "paused", updatedAt: item.updateTime, raw: item
+      }));
     },
     async createRecord(credentials, domainId, input) {
-      await request<null>(credentials, `/records/${encodeURIComponent(domainId)}`, { method: "POST", body: JSON.stringify({ name: input.name, type: input.type, value: input.content, line: input.line || "default", ttl: input.ttl, priority: input.priority ?? undefined }) });
+      // remark 传空字符串是「显式清空」，不能用 || 吞掉。
+      await request<null>(credentials, `/records/${encodeURIComponent(domainId)}`, { method: "POST", body: JSON.stringify({ name: input.name, type: input.type, value: input.content, line: input.line || "default", ttl: input.ttl, priority: input.priority ?? undefined, remark: input.remark === undefined ? undefined : input.remark }) });
       return null;
     },
     async updateRecord(credentials, domainId, recordId, input) {
-      await request<null>(credentials, `/records/${encodeURIComponent(domainId)}/${encodeURIComponent(recordId)}`, { method: "PUT", body: JSON.stringify({ name: input.name, type: input.type, value: input.content, line: input.line || "default", ttl: input.ttl, priority: input.priority ?? undefined }) });
+      await request<null>(credentials, `/records/${encodeURIComponent(domainId)}/${encodeURIComponent(recordId)}`, { method: "PUT", body: JSON.stringify({ name: input.name, type: input.type, value: input.content, line: input.line || "default", ttl: input.ttl, priority: input.priority ?? undefined, remark: input.remark === undefined ? undefined : input.remark }) });
       return null;
     },
     async deleteRecord(credentials, domainId, recordId) {

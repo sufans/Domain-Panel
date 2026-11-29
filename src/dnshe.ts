@@ -31,6 +31,13 @@ export interface ListSubdomainsResponse extends BaseResponse {
   per_page?: number;
 }
 
+/** 单子域名详情响应（subdomains/get，含解析记录与数量） */
+export interface GetSubdomainResponse extends BaseResponse {
+  subdomain?: SubdomainInfo;
+  dns_records?: DnsRecordInfo[];
+  dns_count?: number;
+}
+
 /** 子域名信息 */
 export interface SubdomainInfo {
   id: number;
@@ -181,6 +188,10 @@ export interface CreateDnsRecordParams {
   ttl?: number;
   priority?: number;
   line?: string;
+  /** 上游备注（DNSNEKO 支持；DNSHE / Cloudflare 忽略） */
+  remark?: string;
+  /** 代理开关（Cloudflare / GLEAM 支持；DNSHE / DNSNEKO 忽略） */
+  proxied?: boolean;
   weight?: number;
   port?: number;
   target?: string;
@@ -528,6 +539,18 @@ export class DNSHEClient {
       sort_by: sortBy || undefined,
       sort_dir: sortDir || undefined,
       include_total: 1
+    });
+  }
+
+  /**
+   * 获取单个子域名详情（含解析记录与 dns_count）
+   *
+   * 跨平台统一详情接口是「给定账号 + 域名 ID 直查」的场景；这里用上游的
+   * 定向接口，避免为了一个域名把分页列表全部拉一遍。
+   */
+  async getSubdomain(subdomainId: number | string): Promise<GetSubdomainResponse> {
+    return this.request<GetSubdomainResponse>("subdomains", "get", "GET", {
+      subdomain_id: subdomainId
     });
   }
 
